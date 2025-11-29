@@ -1,0 +1,314 @@
+{% extends "base.html" %}
+
+{% block title %}Hyperviseur ACTIA{% endblock %}
+
+{% block body %}
+<div class="layout">
+  <aside class="panel cameras-panel">
+    <div class="panel-header">
+      <div>
+        <p class="eyebrow">Liste des caméras</p>
+        <h2>{{ cameras|length }} sélectionnables</h2>
+      </div>
+      <button form="camera-selection-form" type="submit" class="apply-selection">Mettre à jour</button>
+    </div>
+    {% if cameras %}
+      <form id="camera-selection-form" class="camera-form" method="get">
+        <ul class="camera-list">
+        {% for cam in cameras %}
+          <li>
+            <label class="camera-option {% if cam.get('id') in selected_ids %}selected{% endif %}">
+              <input type="checkbox"
+                     name="camera_id"
+                     value="{{ cam.get('id') }}"
+                     {% if cam.get('id') in selected_ids %}checked{% endif %}>
+              <span class="camera-option-text">
+                {{ cam.get("name") or "Caméra" }} — {{ cam.get("id") }}
+                <span class="camera-ip">{{ cam.get("ip") }}</span>
+              </span>
+            </label>
+          </li>
+        {% endfor %}
+        </ul>
+      </form>
+      {% if filtered_out and filtered_out > 0 %}
+        <p class="hint">Caméras ignorées (IP manquante) : {{ filtered_out }}</p>
+      {% endif %}
+    {% else %}
+      <p class="hint">Aucune caméra valide retournée.</p>
+    {% endif %}
+  </aside>
+
+  <main class="panel preview-panel">
+    <div class="panel-header">
+      <div>
+        <p class="eyebrow">Aperçu tracking</p>
+        <h2>{% if selected_cameras %}{{ selected_cameras|length }} en cours{% else %}Aucune sélection{% endif %}</h2>
+      </div>
+      <button type="button" id="restart-all" class="apply-selection danger">Relancer tous les flux</button>
+    </div>
+    {% if error %}
+      <div class="error">{{ error }}</div>
+    {% endif %}
+    {% if selected_cameras %}
+      <div class="camera-grid">
+      {% for cam in selected_cameras %}
+        <div class="camera-card"
+             data-tracking-url="{{ url_for('main.camera_tracking', camera_id=cam.get('id')) }}"
+             data-camera-id="{{ cam.get('id') }}">
+          <div class="card-header">
+            <div>
+              <h3>{{ cam.get("name") or cam.get("id") }}</h3>
+              <p class="camera-meta">ID {{ cam.get("id") }} — IP {{ cam.get("ip") or "?" }}</p>
+            </div>
+            <div class="inline-actions">
+              <label class="toggle">
+                <input type="checkbox" class="stream-toggle">
+                <span>Flux vidéo</span>
+              </label>
+              <label class="toggle muted">
+                <input type="checkbox" class="bbox-toggle" disabled>
+                <span>Bounding boxes</span>
+              </label>
+              <label class="toggle muted">
+                <input type="checkbox" class="trajectory-toggle" disabled>
+                <span>Trajectoire</span>
+              </label>
+            </div>
+          </div>
+          <div class="video-container inactive">
+            <img class="camera-feed"
+                 data-base-src="{{ url_for('main.video_feed', camera_id=cam.get('id')) }}"
+                 data-overlay="0"
+                 alt="Flux caméra {{ cam.get('id') }}">
+          </div>
+          <div class="detections">
+            <h4>Résultats tracking</h4>
+            <div class="status">Chargement…</div>
+            <ul></ul>
+          </div>
+        </div>
+      {% endfor %}
+      </div>
+    {% else %}
+      <p class="hint">Sélectionnez une ou plusieurs caméras pour lancer le tracking.</p>
+    {% endif %}
+  </main>
+</div>
+
+<script>
+  (function () {
+    const singleCameraMode = "{{ 1 if single_camera_mode else 0 }}";
+    const form = document.getElementById("camera-selection-form");
+    const applyButton = document.querySelector(".apply-selection");
+    const stopAllButton = document.getElementById("restart-all");
+    if (form) {
+      form.addEventListener("submit", () => {
+        if (applyButton) {
+          applyButton.disabled = true;
+          applyButton.textContent = "Mise à jour…";
+        }
+      });
+    }
+    if (stopAllButton) {
+      stopAllButton.addEventListener("click", () => {
+        stopAllButton.disabled = true;
+        stopAllButton.textContent = "Relance…";
+        fetch("/admin/restart_all", { method: "POST" })
+          .then(() => {
+            stopAllButton.textContent = "Relancé";
+            setTimeout(() => {
+              window.location.reload();
+            }, 500);
+          })
+          .catch(() => {
+            stopAllButton.disabled = false;
+            stopAllButton.textContent = "Relancer tous les flux";
+          });
+      });
+    }
+
+    const setupCard = (card) => {
+      const trackingUrl = card.dataset.trackingUrl;
+      const feed = card.querySelector(".camera-feed");
+      const videoContainer = card.querySelector(".video-container");
+      const list = card.querySelector(".detections ul");
+      const status = card.querySelector(".detections .status");
+      const overlayToggle = card.querySelector(".bbox-toggle");
+      const trajectoryToggle = card.querySelector(".trajectory-toggle");
+      const streamToggle = card.querySelector(".stream-toggle");
+      if (!trackingUrl || !feed || !list || !status || !videoContainer || !streamToggle) {
+        return;
+      }
+
+      let overlay = false;
+      let overlayPaths = false;
+      let streamEnabled = false;
+      let reconnectTimeout = null;
+
+      const buildStreamSrc = () => {
+        const params = new URLSearchParams();
+        if (overlay) {
+          params.set("overlay", "1");
+        }
+        // Si une seule caméra est sélectionnée, on évite le worker overlay pour réduire les threads
+        if (singleCameraMode) {
+          params.set("overlay_worker", "0");
+        }
+        if (overlayPaths) {
+          params.set("trajectories", "1");
+        }
+        params.set("ts", Date.now());
+        const baseSrc = feed.dataset.baseSrc;
+        return `${baseSrc}?${params.toString()}`;
+      };
+
+      const refreshStream = () => {
+        if (!streamEnabled) {
+          return;
+        }
+        feed.src = buildStreamSrc();
+      };
+
+      const stopStream = () => {
+        streamEnabled = false;
+        videoContainer.classList.add("inactive");
+        feed.removeAttribute("src");
+        feed.dataset.overlay = "0";
+        overlay = false;
+        overlayPaths = false;
+        if (overlayToggle) {
+          overlayToggle.checked = false;
+          overlayToggle.disabled = true;
+          overlayToggle.parentElement?.classList.add("muted");
+        }
+        if (trajectoryToggle) {
+          trajectoryToggle.checked = false;
+          trajectoryToggle.disabled = true;
+          trajectoryToggle.parentElement?.classList.add("muted");
+        }
+        if (reconnectTimeout) {
+          clearTimeout(reconnectTimeout);
+          reconnectTimeout = null;
+        }
+      };
+
+      const startStream = () => {
+        streamEnabled = true;
+        videoContainer.classList.remove("inactive");
+        if (overlayToggle) {
+          overlayToggle.disabled = false;
+          overlayToggle.parentElement?.classList.remove("muted");
+        }
+        if (trajectoryToggle) {
+          const disableTraj = !overlay;
+          trajectoryToggle.disabled = disableTraj;
+          trajectoryToggle.parentElement?.classList.toggle("muted", disableTraj);
+        }
+        refreshStream();
+      };
+
+      const scheduleReconnect = () => {
+        if (!streamEnabled) {
+          return;
+        }
+        if (reconnectTimeout) {
+          clearTimeout(reconnectTimeout);
+        }
+        reconnectTimeout = setTimeout(refreshStream, 3000);
+      };
+
+      feed.addEventListener("error", scheduleReconnect);
+      window.addEventListener("focus", refreshStream);
+      streamToggle.addEventListener("change", () => {
+        if (streamToggle.checked) {
+          startStream();
+        } else {
+          stopStream();
+        }
+      });
+      if (overlayToggle) {
+        overlayToggle.addEventListener("change", () => {
+          overlay = overlayToggle.checked;
+          feed.dataset.overlay = overlay ? "1" : "0";
+          if (!overlay && trajectoryToggle) {
+            overlayPaths = false;
+            trajectoryToggle.checked = false;
+            trajectoryToggle.disabled = true;
+            trajectoryToggle.parentElement?.classList.add("muted");
+          } else if (overlay && trajectoryToggle) {
+            trajectoryToggle.disabled = false;
+            trajectoryToggle.parentElement?.classList.remove("muted");
+          }
+          refreshStream();
+        });
+      }
+      if (trajectoryToggle) {
+        trajectoryToggle.addEventListener("change", () => {
+          if (trajectoryToggle.checked && overlayToggle && !overlayToggle.checked) {
+            overlayToggle.checked = true;
+            overlay = true;
+            feed.dataset.overlay = "1";
+            overlayToggle.parentElement?.classList.remove("muted");
+          }
+          overlayPaths = trajectoryToggle.checked && overlay;
+          refreshStream();
+        });
+      }
+
+      const renderTracks = (tracks, stale) => {
+        list.innerHTML = "";
+        if (stale) {
+          status.textContent = "En attente d'une image récente…";
+          return;
+        }
+        if (!tracks.length) {
+          status.textContent = "Aucune détection pertinente";
+          return;
+        }
+        status.textContent = "Tracking en temps réel";
+        tracks.forEach((track) => {
+          const li = document.createElement("li");
+          const label = document.createElement("span");
+          label.className = "label";
+          const id = track.id ? `ID ${track.id}` : "ID ?";
+          label.textContent = `${id} — ${track.label || "Objet"}`;
+          const conf = document.createElement("span");
+          conf.className = "confidence";
+          const confidence = typeof track.confidence === "number" ? track.confidence.toFixed(1) : track.confidence;
+          conf.textContent = confidence ? `${confidence}%` : "";
+          li.appendChild(label);
+          li.appendChild(conf);
+          list.appendChild(li);
+        });
+      };
+
+      const fetchTracking = () => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3000);
+        fetch(`${trackingUrl}?ts=${Date.now()}`, { signal: controller.signal })
+          .then((response) => response.json().then((data) => ({ ok: response.ok, data })))
+          .then(({ ok, data }) => {
+            clearTimeout(timeout);
+            if (!ok) {
+              status.textContent = data.error || "Tracking indisponible.";
+              list.innerHTML = "";
+              return;
+            }
+            renderTracks(data.tracks || [], data.stale);
+          })
+          .catch(() => {
+            clearTimeout(timeout);
+            status.textContent = "Erreur lors de la récupération du tracking.";
+            list.innerHTML = "";
+          });
+      };
+
+      fetchTracking();
+      setInterval(fetchTracking, 800);
+    };
+
+    document.querySelectorAll(".camera-card").forEach(setupCard);
+  })();
+</script>
+{% endblock %}
