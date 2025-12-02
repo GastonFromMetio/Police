@@ -51,7 +51,7 @@ def _parse_number(key: str, default: float, caster):
         return default
 
 
-DEFAULT_CONFIDENCE = _parse_number("RTDETR_CONFIDENCE", 0.7, float)
+DEFAULT_CONFIDENCE = _parse_number("RTDETR_CONFIDENCE", 0.6, float)
 MAX_DETECTIONS = _parse_number("RTDETR_MAX_DETECTIONS", 10, int)
 # 0 = pas de reuse : on refait une inference à chaque appel
 DEFAULT_MAX_AGE = max(0.0, _parse_number("RTDETR_MAX_AGE", 0.0, float))
@@ -60,6 +60,8 @@ RESIZE_DOWNSCALE = _parse_number("RTDETR_DOWNSCALE", 1.0, float)
 INFER_IMGSZ = _parse_number("RTDETR_IMGSZ", 640, int)
 # Intervalle mini entre inférences (0 = chaque frame si le lock est dispo)
 MIN_INFER_INTERVAL = max(0.0, _parse_number("RTDETR_MIN_INTERVAL", 0.0, float))
+# Restreint les classes d'intérêt pour limiter le bruit.
+FOCUSED_CLASSES = {cls.lower() for cls in ("person", "truck", "car")}
 
 
 class DetectionUnavailable(RuntimeError):
@@ -185,7 +187,10 @@ class RTDetrDetector:
                     reverse=True,
                 )[: self.max_detections]
                 for idx, confidence, coords in paired:
-                    label = names.get(idx, str(idx))
+                    raw_label = names.get(idx, str(idx))
+                    label = str(raw_label)
+                    if label.lower() not in FOCUSED_CLASSES:
+                        continue
                     x1, y1, x2, y2 = coords
                     if scale_x != 1.0 or scale_y != 1.0:
                         x1 *= scale_x

@@ -26,6 +26,7 @@ from app.services.streams import (
     generate_frames,
     get_cached_tracks,
     get_or_update_tracks,
+    get_last_tracking_duration,
     manager,
     stop_all_workers,
 )
@@ -271,7 +272,14 @@ def camera_tracking(camera_id: str):
     except Exception as exc:  # pragma: no cover - runtime safety
         return jsonify({"error": f"Tracking erreur: {exc}"}), 500
 
-    return jsonify({"tracks": tracks, "stale": False})
+    duration = get_last_tracking_duration(camera_id)
+    return jsonify(
+        {
+            "tracks": tracks,
+            "stale": False,
+            "duration_ms": round(duration * 1000, 2) if duration is not None else None,
+        }
+    )
 
 
 @bp.route("/db/health", methods=["GET"])

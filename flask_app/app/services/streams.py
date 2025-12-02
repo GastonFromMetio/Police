@@ -37,6 +37,10 @@ _TRACK_HISTORY_LOCK = threading.Lock()
 _TRACKS_CACHE: Dict[str, Tuple[List[Dict[str, float]], float]] = {}
 _TRACKS_CACHE_LOCK = threading.Lock()
 
+# Stats de timing tracking par caméra: camera_id -> last_duration_seconds
+_TRACK_TIMING: Dict[str, float] = {}
+_TRACK_TIMING_LOCK = threading.Lock()
+
 # Workers overlay par caméra
 _OVERLAY_WORKERS: Dict[str, "OverlayWorker"] = {}
 _OVERLAY_WORKERS_LOCK = threading.Lock()
@@ -231,6 +235,89 @@ class SnapshotStreamWorker:
         self._thread.join(timeout=1)
 
 
+class HttpMJPEGStreamWorker:
+    """Stream MJPEG over HTTP (IP Webcam /video) en gardant le dernier frame frais."""
+
+    def __init__(
+        self,
+        camera_id: str,
+        source_url: str,
+        stale_after: float = 3.0,
+    ) -> None:
+        self.camera_id = camera_id
+        self.source_url = source_url
+        self.stale_after = stale_after
+
+        self._frame_lock = threading.Lock()
+        self._last_frame: bytes | None = None
+        self._last_raw_frame: np.ndarray | None = None
+        self._last_ts: float = 0.0
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                resp = requests.get(self.source_url, stream=True, timeout=5)
+                resp.raise_for_status()
+                buffer = b""
+                for chunk in resp.iter_content(chunk_size=2048):
+                    if self._stop_event.is_set():
+                        break
+                    if not chunk:
+                        continue
+                    buffer += chunk
+
+                    # Extraction simple par marqueurs JPEG pour rester robuste aux headers non standards
+                    start = buffer.find(b"\xff\xd8")
+                    end = buffer.find(b"\xff\xd9", start + 2)
+                    if start != -1 and end != -1:
+                        jpeg_bytes = buffer[start : end + 2]
+                        buffer = buffer[end + 2 :]
+
+                        arr = np.frombuffer(jpeg_bytes, np.uint8)
+                        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                        if frame is None:
+                            continue
+                        ret, buffer_enc = cv2.imencode(".jpg", frame)
+                        if not ret:
+                            continue
+                        now = time.time()
+                        with self._frame_lock:
+                            self._last_raw_frame = frame
+                            self._last_frame = buffer_enc.tobytes()
+                            self._last_ts = now
+
+                    # Evite que le buffer grossisse indéfiniment si on loupe les marqueurs
+                    if len(buffer) > 2_000_000:
+                        buffer = buffer[-200_000:]
+
+            except Exception as exc:  # pragma: no cover - runtime guard
+                print(f"[HttpMJPEGStreamWorker] {self.camera_id} erreur: {exc}")
+                time.sleep(1.0)
+
+    def get_latest_frame(self) -> bytes | None:
+        with self._frame_lock:
+            frame = self._last_frame
+            ts = self._last_ts
+        if frame and (time.time() - ts) <= self.stale_after:
+            return frame
+        return None
+
+    def get_latest_raw_frame(self) -> np.ndarray | None:
+        with self._frame_lock:
+            frame = self._last_raw_frame
+            ts = self._last_ts
+        if frame is not None and (time.time() - ts) <= self.stale_after:
+            return frame
+        return None
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._thread.join(timeout=1)
+
+
 class RTSPStreamManager:
     """Keep a cache of running workers to avoid reopening RTSP sessions."""
 
@@ -290,6 +377,10 @@ class RTSPStreamManager:
                         source_url,
                         refresh_seconds=refresh_seconds or 1.0,
                     )
+                elif camera_type == "http":
+                    if not source_url:
+                        raise RuntimeError("URL MJPEG manquante pour la caméra externe.")
+                    worker = HttpMJPEGStreamWorker(camera_id, source_url)
                 else:
                     worker = RTSPStreamWorker(camera_id, params, source_url=source_url)
                 self._workers[key] = worker
@@ -559,10 +650,18 @@ def get_or_update_tracks(
     start = time.time()
     tracks = tracker.update(camera_id, frame)
     duration = time.time() - start
+    with _TRACK_TIMING_LOCK:
+        _TRACK_TIMING[camera_id] = duration
     if duration > 1.0:
         print(f"[Tracking] {camera_id} update a pris {duration:.2f}s")
     _update_tracks_cache(camera_id, tracks)
     return tracks
+
+
+def get_last_tracking_duration(camera_id: str) -> float | None:
+    """Retourne la durée (en secondes) du dernier tracking pour cette caméra."""
+    with _TRACK_TIMING_LOCK:
+        return _TRACK_TIMING.get(camera_id)
 
 
 def generate_frames(
@@ -614,13 +713,18 @@ def generate_frames(
 
         if overlay_boxes and use_overlay_worker:
             # Lecture du dernier overlay prêt dans le cache
+            overlay_frame = None
             with _OVERLAY_CACHE_LOCK:
                 cached = _OVERLAY_CACHE.get(camera_id)
             if cached:
                 encoded, ts = cached
-                encoded_frame = encoded
+                # Si l'overlay est trop vieux, on préfère un frame brut frais
+                if (time.time() - ts) <= 0.8:
+                    overlay_frame = encoded
+            if overlay_frame is not None:
+                encoded_frame = overlay_frame
             else:
-                # Pas encore d'overlay => fallback sur frame brute
+                # Pas encore d'overlay (ou trop vieux) => fallback sur frame brute
                 frame = base_worker.get_latest_frame()
                 encoded_frame = frame if frame is not None else PLACEHOLDER_JPEG
         elif overlay_boxes:

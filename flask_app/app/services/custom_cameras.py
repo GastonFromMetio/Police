@@ -26,7 +26,7 @@ _EXTRA_CAMERAS: List[Dict[str, str]] = [
         "name": "Caméra Smartphone (IP Webcam)",
         # Flux MJPEG continu pour plus de fluidité (IP Webcam -> /video)
         "type": "http",
-        "url": "http://192.168.0.94:8080/video",
+        "url": "http://10.20.0.198:8080/video",
         # Détection plus fréquente pour réduire la latence des boxes
         "detection_stride": 1,
         "ip": "10.20.0.54",
