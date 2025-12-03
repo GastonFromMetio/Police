@@ -53,3 +53,46 @@ class TrackEvent(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
     camera = db.relationship("Camera", backref=db.backref("track_events", lazy=True))
+
+
+class CameraLine(db.Model):
+    """Single line (two points) configured per camera for crossing detection."""
+
+    __tablename__ = "camera_lines"
+    __table_args__ = (db.Index("ix_line_camera_id", "camera_id"),)
+
+    id = db.Column(db.BigInteger, primary_key=True)
+    camera_id = db.Column(
+        db.BigInteger, db.ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    # Normalized coordinates (0-1) relative to frame width/height
+    x1 = db.Column(db.Float, nullable=False)
+    y1 = db.Column(db.Float, nullable=False)
+    x2 = db.Column(db.Float, nullable=False)
+    y2 = db.Column(db.Float, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = db.Column(
+        db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    camera = db.relationship("Camera", backref=db.backref("line", uselist=False, lazy=True))
+
+
+class LineCrossingEvent(db.Model):
+    """History of line crossings per track to analyze flow direction."""
+
+    __tablename__ = "line_crossings"
+    __table_args__ = (db.Index("ix_cross_camera_time", "camera_id", "crossed_at"),)
+
+    id = db.Column(db.BigInteger, primary_key=True)
+    camera_id = db.Column(
+        db.BigInteger, db.ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    track_key = db.Column(db.String(128), nullable=False)
+    direction = db.Column(db.String(16), nullable=False)
+    label = db.Column(db.String(64), nullable=True)
+    confidence = db.Column(db.Float, nullable=True)
+    crossed_at = db.Column(db.DateTime, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    camera = db.relationship("Camera", backref=db.backref("line_crossings", lazy=True))

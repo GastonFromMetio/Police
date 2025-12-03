@@ -11,6 +11,7 @@ import numpy as np
 
 from app.services.detections import _parse_number
 from app.services.detections import ensure_recent_detections
+from app.services.lines import get_line_for_frame
 from app.services.track_persistence import track_store
 
 
@@ -22,6 +23,24 @@ class Track:
     confidence: float
     last_seen: float
     started_at: float
+
+
+def _center(bbox: List[float]) -> Tuple[float, float]:
+    x1, y1, x2, y2 = bbox
+    return (x1 + x2) / 2.0, (y1 + y2) / 2.0
+
+
+def _point_side(
+    line: Tuple[Tuple[float, float], Tuple[float, float]],
+    point: Tuple[float, float],
+) -> int:
+    """Return the side of point relative to the oriented line AB (-1, 0, 1)."""
+    (ax, ay), (bx, by) = line
+    px, py = point
+    cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+    if abs(cross) < 1e-3:
+        return 0
+    return 1 if cross > 0 else -1
 
 
 def _iou(box_a: List[float], box_b: List[float]) -> float:
@@ -67,6 +86,8 @@ class ByteTracker:
         self._tracks: List[Track] = []
         self._next_id = 1
         self._lock = threading.Lock()
+        # track_id -> last side of the line (-1/1)
+        self._line_sides: Dict[int, int] = {}
 
     def _match(self, tracks: List[Track], detections: List[Dict[str, object]]) -> Tuple[List[Tuple[Track, Dict[str, object]]], List[Track], List[Dict[str, object]]]:
         """Greedy IoU matching between tracks and detections."""
@@ -115,6 +136,8 @@ class ByteTracker:
         track_store.record_camera(camera_id)
         new_tracks: List[Track] = []
         ended_tracks: List[Track] = []
+        crossing_events: List[Tuple[int, str, str | None, float | None]] = []
+        line_points = get_line_for_frame(camera_id, frame.shape)
 
         if not self._lock.acquire(timeout=0.5):
             # Évite de bloquer /tracking : on retourne l'état courant
@@ -186,6 +209,25 @@ class ByteTracker:
             current_ids = {t.track_id for t in self._tracks}
             new_tracks = [t for t in self._tracks if t.track_id not in previous_ids]
             ended_tracks = [t for t in previous_tracks if t.track_id not in current_ids]
+
+            if line_points:
+                for track in tracks:
+                    side = _point_side(line_points, _center(track.bbox))
+                    prev_side = self._line_sides.get(track.track_id)
+                    # Si on est "sur" la ligne (side=0), on conserve la dernière info utile
+                    effective_prev = prev_side
+                    if side == 0 and prev_side is not None:
+                        side = prev_side
+                    if side != 0:
+                        if effective_prev is not None and effective_prev != 0 and effective_prev != side:
+                            direction = "A->B" if effective_prev < side else "B->A"
+                            crossing_events.append(
+                                (track.track_id, direction, track.label, track.confidence)
+                            )
+                        self._line_sides[track.track_id] = side
+
+            for track in ended_tracks:
+                self._line_sides.pop(track.track_id, None)
         finally:
             self._lock.release()
 
@@ -199,7 +241,10 @@ class ByteTracker:
             )
         for track in ended_tracks:
             track_store.record_end(camera_id, track.track_id, now)
+        for track_id, direction, label, confidence in crossing_events:
+            track_store.record_line_crossing(camera_id, track_id, now, direction, label, confidence)
 
+        crossing_by_id = {tid: direction for tid, direction, _, _ in crossing_events}
         return [
             {
                 "id": track.track_id,
@@ -207,6 +252,7 @@ class ByteTracker:
                 "label": track.label,
                 "confidence": track.confidence,
                 "age_sec": round(now - track.last_seen, 3),
+                "line_crossing": crossing_by_id.get(track.track_id),
             }
             for track in tracks
         ]

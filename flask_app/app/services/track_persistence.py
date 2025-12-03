@@ -15,7 +15,7 @@ from typing import Dict, Tuple
 
 from flask import Flask
 
-from app.db_models import Camera, TrackEvent
+from app.db_models import Camera, TrackEvent, LineCrossingEvent
 from app.extensions.database import db
 
 
@@ -82,6 +82,28 @@ class TrackPersistence:
         }
         self._enqueue("end", payload)
 
+    def record_line_crossing(
+        self,
+        camera_id: str,
+        track_id: int,
+        crossed_at: float,
+        direction: str,
+        label: str | None = None,
+        confidence: float | None = None,
+    ) -> None:
+        """Persist line crossing direction asynchronously."""
+        if not self._enabled:
+            return
+        payload = {
+            "camera_id": camera_id,
+            "track_id": track_id,
+            "ts": crossed_at,
+            "direction": direction,
+            "label": label,
+            "confidence": confidence,
+        }
+        self._enqueue("cross", payload)
+
     def _enqueue(self, kind: str, payload: Dict[str, object]) -> None:
         try:
             self._queue.put_nowait((kind, payload))
@@ -105,6 +127,8 @@ class TrackPersistence:
                         self._persist_start(payload)
                     elif kind == "end":
                         self._persist_end(payload)
+                    elif kind == "cross":
+                        self._persist_cross(payload)
                     db.session.commit()
             except Exception as exc:  # pragma: no cover - runtime guard
                 db.session.rollback()
@@ -147,6 +171,21 @@ class TrackPersistence:
         )
         if event:
             event.ended_at = datetime.fromtimestamp(float(payload.get("ts", 0.0)))
+
+    def _persist_cross(self, payload: Dict[str, object]) -> None:
+        camera = self._ensure_camera(str(payload.get("camera_id")))
+        track_key = self._build_track_key(camera.external_id, int(payload.get("track_id", 0)))
+        event = LineCrossingEvent(
+            camera_id=camera.id,
+            track_key=track_key,
+            direction=str(payload.get("direction", ""))[:16],
+            label=str(payload.get("label")) if payload.get("label") else None,
+            confidence=float(payload.get("confidence", 0.0))
+            if payload.get("confidence") is not None
+            else None,
+            crossed_at=datetime.fromtimestamp(float(payload.get("ts", 0.0))),
+        )
+        db.session.add(event)
 
     def _ensure_camera(self, external_id: str) -> Camera:
         camera = Camera.query.filter_by(external_id=external_id).first()

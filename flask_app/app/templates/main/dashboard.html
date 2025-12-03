@@ -68,11 +68,11 @@
               </label>
               <label class="toggle muted">
                 <input type="checkbox" class="bbox-toggle" disabled>
-                <span>Bounding boxes</span>
+                <span>Tracking</span>
               </label>
               <label class="toggle muted">
                 <input type="checkbox" class="trajectory-toggle" disabled>
-                <span>Trajectoire</span>
+                <span>Trajectoires</span>
               </label>
             </div>
           </div>
@@ -81,12 +81,22 @@
                  data-base-src="{{ url_for('main.video_feed', camera_id=cam.get('id')) }}"
                  data-overlay="0"
                  alt="Flux caméra {{ cam.get('id') }}">
+            <canvas class="line-overlay"></canvas>
           </div>
           <div class="detections">
             <h4>Résultats tracking</h4>
             <div class="status">Chargement…</div>
             <div class="timing">Dernier temps de traitement : <span class="duration">—</span></div>
             <ul></ul>
+          </div>
+          <div class="line-editor">
+            <h4>Configurer la ligne</h4>
+            <div class="line-actions">
+              <button type="button" class="line-draw secondary">Tracer sur l'image</button>
+              <button type="button" class="line-save">Sauvegarder</button>
+              <button type="button" class="line-delete danger">Supprimer</button>
+              <span class="line-status"></span>
+            </div>
           </div>
         </div>
       {% endfor %}
@@ -139,6 +149,12 @@
       const overlayToggle = card.querySelector(".bbox-toggle");
       const trajectoryToggle = card.querySelector(".trajectory-toggle");
       const streamToggle = card.querySelector(".stream-toggle");
+      const overlayCanvas = card.querySelector(".line-overlay");
+      const overlayCtx = overlayCanvas ? overlayCanvas.getContext("2d") : null;
+      const lineSave = card.querySelector(".line-save");
+      const lineDraw = card.querySelector(".line-draw");
+      const lineDelete = card.querySelector(".line-delete");
+      const lineStatus = card.querySelector(".line-status");
       if (!trackingUrl || !feed || !list || !status || !videoContainer || !streamToggle) {
         return;
       }
@@ -147,6 +163,14 @@
       let overlayPaths = false;
       let streamEnabled = false;
       let reconnectTimeout = null;
+      let currentLine = null;
+      let drawMode = false;
+      let pendingPoint = null;
+      const clearOverlay = () => {
+        if (overlayCtx && overlayCanvas) {
+          overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+        }
+      };
 
       const buildStreamSrc = () => {
         const params = new URLSearchParams();
@@ -161,6 +185,76 @@
         return `${baseSrc}?${params.toString()}`;
       };
 
+      const drawOverlayLine = () => {
+        if (!overlayCanvas || !overlayCtx) return;
+        overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+        if (!currentLine) return;
+        const { x1, y1, x2, y2 } = currentLine;
+        if (
+          typeof x1 !== "number" ||
+          typeof y1 !== "number" ||
+          typeof x2 !== "number" ||
+          typeof y2 !== "number"
+        ) {
+          return;
+        }
+        overlayCtx.strokeStyle = "#10b981";
+        overlayCtx.lineWidth = 3;
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(x1 * overlayCanvas.width, y1 * overlayCanvas.height);
+        overlayCtx.lineTo(x2 * overlayCanvas.width, y2 * overlayCanvas.height);
+        overlayCtx.stroke();
+        overlayCtx.fillStyle = "#10b981";
+        overlayCtx.beginPath();
+        overlayCtx.arc(x1 * overlayCanvas.width, y1 * overlayCanvas.height, 5, 0, Math.PI * 2);
+        overlayCtx.fill();
+        overlayCtx.beginPath();
+        overlayCtx.arc(x2 * overlayCanvas.width, y2 * overlayCanvas.height, 5, 0, Math.PI * 2);
+        overlayCtx.fill();
+        // Flèche perpendiculaire A->B (A côté droit, B côté gauche du segment 1->2)
+        const midX = (x1 + x2) / 2;
+        const midY = (y1 + y2) / 2;
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const len = Math.sqrt(dx * dx + dy * dy) || 1;
+        // normale orientée vers la gauche du segment (B)
+        const nx = -dy / len;
+        const ny = dx / len;
+        const arrowLen = 0.06; // proportion du canvas
+        const baseX = midX - nx * arrowLen * 0.5;
+        const baseY = midY - ny * arrowLen * 0.5;
+        const tipX = midX + nx * arrowLen * 0.5;
+        const tipY = midY + ny * arrowLen * 0.5;
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(baseX * overlayCanvas.width, baseY * overlayCanvas.height);
+        overlayCtx.lineTo(tipX * overlayCanvas.width, tipY * overlayCanvas.height);
+        overlayCtx.stroke();
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(tipX * overlayCanvas.width, tipY * overlayCanvas.height);
+        overlayCtx.lineTo(
+          (tipX - ny * arrowLen * 0.4) * overlayCanvas.width,
+          (tipY + nx * arrowLen * 0.4) * overlayCanvas.height
+        );
+        overlayCtx.lineTo(
+          (tipX + ny * arrowLen * 0.4) * overlayCanvas.width,
+          (tipY - nx * arrowLen * 0.4) * overlayCanvas.height
+        );
+        overlayCtx.closePath();
+        overlayCtx.fill();
+        // Etiquettes côté A/B
+        overlayCtx.fillStyle = "rgba(15, 23, 42, 0.8)";
+        overlayCtx.font = "bold 12px sans-serif";
+        overlayCtx.fillText("B (gauche)", (midX + nx * 0.08) * overlayCanvas.width, (midY + ny * 0.08) * overlayCanvas.height);
+        overlayCtx.fillText("A (droite)", (midX - nx * 0.08) * overlayCanvas.width, (midY - ny * 0.08) * overlayCanvas.height);
+      };
+
+      const resizeOverlay = () => {
+        if (!overlayCanvas) return;
+        overlayCanvas.width = feed.clientWidth || feed.naturalWidth || 0;
+        overlayCanvas.height = feed.clientHeight || feed.naturalHeight || 0;
+        drawOverlayLine();
+      };
+
       const refreshStream = () => {
         if (!streamEnabled) {
           return;
@@ -171,6 +265,7 @@
       const stopStream = () => {
         streamEnabled = false;
         videoContainer.classList.add("inactive");
+        clearOverlay();
         feed.removeAttribute("src");
         feed.dataset.overlay = "0";
         overlay = false;
@@ -194,6 +289,7 @@
       const startStream = () => {
         streamEnabled = true;
         videoContainer.classList.remove("inactive");
+        resizeOverlay();
         if (overlayToggle) {
           overlayToggle.disabled = false;
           overlayToggle.parentElement?.classList.remove("muted");
@@ -217,6 +313,8 @@
       };
 
       feed.addEventListener("error", scheduleReconnect);
+      feed.addEventListener("load", resizeOverlay);
+      window.addEventListener("resize", resizeOverlay);
       window.addEventListener("focus", refreshStream);
       streamToggle.addEventListener("change", () => {
         if (streamToggle.checked) {
@@ -274,7 +372,8 @@
           const label = document.createElement("span");
           label.className = "label";
           const id = track.id ? `ID ${track.id}` : "ID ?";
-          label.textContent = `${id} — ${track.label || "Objet"}`;
+          const direction = track.line_crossing ? ` • Passage ${track.line_crossing}` : "";
+          label.textContent = `${id} — ${track.label || "Objet"}${direction}`;
           const conf = document.createElement("span");
           conf.className = "confidence";
           const confidence = typeof track.confidence === "number" ? track.confidence.toFixed(1) : track.confidence;
@@ -314,6 +413,131 @@
 
       fetchTracking();
       setInterval(fetchTracking, 800);
+
+      const setLineStatus = (text, ok = true) => {
+        if (!lineStatus) return;
+        lineStatus.textContent = text;
+        lineStatus.style.color = ok ? "green" : "red";
+      };
+
+      const loadLine = () => {
+        fetch(`/cameras/${encodeURIComponent(card.dataset.cameraId)}/line`)
+          .then((resp) =>
+            resp.json().then((data) => ({ ok: resp.ok, data }))
+          )
+          .then(({ ok, data }) => {
+            if (ok && data.line) {
+              const { x1, y1, x2, y2 } = data.line;
+              currentLine = { x1: Number(x1), y1: Number(y1), x2: Number(x2), y2: Number(y2) };
+              drawOverlayLine();
+              setLineStatus("Ligne chargée", true);
+            } else {
+              currentLine = null;
+              drawOverlayLine();
+              setLineStatus("Aucune ligne", true);
+            }
+          })
+          .catch(() => setLineStatus("Erreur chargement", false));
+      };
+
+      if (lineSave) {
+        lineSave.addEventListener("click", () => {
+          if (!currentLine) {
+            setLineStatus("Tracez une ligne sur l'image avant de sauvegarder.", false);
+            return;
+          }
+          const { x1, y1, x2, y2 } = currentLine;
+          const width = feed.naturalWidth || feed.clientWidth || 0;
+          const height = feed.naturalHeight || feed.clientHeight || 0;
+          if (!width || !height) {
+            setLineStatus("Flux non chargé : impossible d'enregistrer la ligne.", false);
+            return;
+          }
+          const payload = {
+            x1: x1 * width,
+            y1: y1 * height,
+            x2: x2 * width,
+            y2: y2 * height,
+            frame_width: width,
+            frame_height: height,
+          };
+          setLineStatus("Enregistrement…", true);
+          fetch(`/cameras/${encodeURIComponent(card.dataset.cameraId)}/line`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          })
+            .then((resp) =>
+              resp.json().then((data) => ({ ok: resp.ok, data }))
+            )
+            .then(({ ok, data }) => {
+              if (ok && data.line) {
+                const { x1: lx1, y1: ly1, x2: lx2, y2: ly2 } = data.line;
+                currentLine = { x1: Number(lx1), y1: Number(ly1), x2: Number(lx2), y2: Number(ly2) };
+                drawOverlayLine();
+                setLineStatus("Ligne enregistrée", true);
+              } else {
+                setLineStatus(data.error || "Erreur sauvegarde", false);
+              }
+            })
+            .catch(() => setLineStatus("Erreur réseau", false));
+        });
+      }
+
+      if (lineDraw) {
+        lineDraw.addEventListener("click", () => {
+          drawMode = !drawMode;
+          pendingPoint = null;
+          lineDraw.textContent = drawMode ? "Cliquez sur l'image (2 points)" : "Tracer sur l'image";
+          setLineStatus(
+            drawMode
+              ? "Choisissez deux points. A= droite du segment (1→2), B= gauche. A→B = droite vers gauche."
+              : "Mode dessin désactivé",
+            true
+          );
+        });
+      }
+
+      if (lineDelete) {
+        lineDelete.addEventListener("click", () => {
+          setLineStatus("Suppression…", true);
+          fetch(`/cameras/${encodeURIComponent(card.dataset.cameraId)}/line`, {
+            method: "DELETE",
+          })
+            .then((resp) =>
+              resp.json().then((data) => ({ ok: resp.ok, data }))
+            )
+            .then(({ ok }) => {
+              if (ok) {
+                currentLine = null;
+                drawOverlayLine();
+                setLineStatus("Ligne supprimée", true);
+              } else {
+                setLineStatus("Aucune ligne à supprimer", false);
+              }
+            })
+            .catch(() => setLineStatus("Erreur réseau", false));
+        });
+      }
+
+      videoContainer.addEventListener("click", (evt) => {
+        if (!drawMode) return;
+        const rect = feed.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const normX = (evt.clientX - rect.left) / rect.width;
+        const normY = (evt.clientY - rect.top) / rect.height;
+        if (!pendingPoint) {
+          pendingPoint = { x: normX, y: normY };
+          setLineStatus("Point A placé, cliquez pour le point B", true);
+        } else {
+          currentLine = { x1: pendingPoint.x, y1: pendingPoint.y, x2: normX, y2: normY };
+          pendingPoint = null;
+          drawOverlayLine();
+          setLineStatus("Ligne prête, cliquez sur Sauvegarder", true);
+        }
+      });
+
+      loadLine();
     };
 
     document.querySelectorAll(".camera-card").forEach(setupCard);

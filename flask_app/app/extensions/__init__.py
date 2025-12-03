@@ -8,6 +8,7 @@ from flask import Flask
 
 from app.extensions.database import db
 from app.services.track_persistence import track_store
+from app.services.lines import init_line_cache
 
 
 def init_extensions(app: Flask) -> None:
@@ -18,3 +19,4 @@ def init_extensions(app: Flask) -> None:
     track_store.init_app(app)
     with app.app_context():
         db.create_all()
+    init_line_cache(app)

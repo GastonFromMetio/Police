@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import defaultdict, deque
@@ -13,6 +14,24 @@ import requests
 
 from app.services.detections import DetectionUnavailable, ensure_recent_detections
 from app.services.tracking import registry as tracking_registry
+
+# Paramétrage overlay via .env (fréquence et stride d'inférence)
+def _env_float(key: str, default: float) -> float:
+    try:
+        return float(os.environ.get(key, default))
+    except Exception:
+        return default
+
+
+def _env_int(key: str, default: int) -> int:
+    try:
+        return int(float(os.environ.get(key, default)))
+    except Exception:
+        return default
+
+
+OVERLAY_TARGET_FPS = max(1.0, _env_float("OVERLAY_TARGET_FPS", 10.0))
+OVERLAY_DETECTION_STRIDE = max(1, _env_int("OVERLAY_DETECTION_STRIDE", 2))
 
 PLACEHOLDER_JPEG = (
     b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00H\x00H\x00\x00\xff\xe1\x00\x9a"
@@ -398,19 +417,12 @@ def _draw_detections(frame: np.ndarray, detections: List[Dict[str, float]]) -> n
         x1, y1, x2, y2 = [int(v) for v in bbox]
         label = det.get("label", "obj")
         conf = det.get("confidence")
+        cx = int((x1 + x2) / 2)
+        cy = int((y1 + y2) / 2)
         color = (0, 190, 255)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        text = f"{label} {conf:.1f}%" if isinstance(conf, (int, float)) else label
-        cv2.putText(
-            frame,
-            text,
-            (x1, max(y1 - 10, 0)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
+        cv2.circle(frame, (cx, cy), 6, color, thickness=-1)
+        text = f"{label} {conf:.1f}%" if isinstance(conf, (int, float)) else str(label)
+        cv2.putText(frame, text, (cx + 8, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
     return frame
 
 
@@ -441,21 +453,9 @@ def _draw_tracks(
         label = track.get("label", "obj")
         track_id = track.get("id")
         conf = track.get("confidence")
-        text = f"ID {track_id} - {label}" if track_id is not None else str(label)
-        if isinstance(conf, (int, float)):
-            text += f" {conf:.1f}%"
+        cx = int((x1 + x2) / 2)
+        cy = int((y1 + y2) / 2)
         color = (80, 220, 100)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(
-            frame,
-            text,
-            (x1, max(y1 - 10, 0)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
         if show_paths:
             key = (camera_id, int(track_id)) if track_id is not None else None
             if key:
@@ -463,7 +463,21 @@ def _draw_tracks(
                     pts = list(_TRACK_HISTORY.get(key, []))
                 if len(pts) >= 2:
                     pts_np = np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
-                    cv2.polylines(frame, [pts_np], isClosed=False, color=color, thickness=1)
+                    cv2.polylines(frame, [pts_np], isClosed=False, color=color, thickness=2)
+        cv2.circle(frame, (cx, cy), 7, color, thickness=-1)
+        text = f"ID {track_id}" if track_id is not None else str(label)
+        if isinstance(conf, (int, float)):
+            text += f" {conf:.1f}%"
+        cv2.putText(
+            frame,
+            text,
+            (cx + 10, cy),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
     return frame
 
 
@@ -496,9 +510,9 @@ class OverlayWorker:
         camera_id: str,
         params: Dict[str, Any],
         base_worker: RTSPStreamWorker | SnapshotStreamWorker,
-        target_fps: float = 10.0,
+        target_fps: float = OVERLAY_TARGET_FPS,
         paths_enabled: bool = False,
-        detection_stride: int = 5,
+        detection_stride: int = OVERLAY_DETECTION_STRIDE,
     ) -> None:
         self.camera_id = camera_id
         self.params = params
@@ -598,9 +612,9 @@ def ensure_overlay_worker(
                 camera_id,
                 params,
                 base_worker,
-                target_fps=target_fps or 10.0,
+                target_fps=target_fps or OVERLAY_TARGET_FPS,
                 paths_enabled=paths_enabled,
-                detection_stride=detection_stride or 5,
+                detection_stride=detection_stride or OVERLAY_DETECTION_STRIDE,
             )
             _OVERLAY_WORKERS[camera_id] = worker
         else:
@@ -696,16 +710,16 @@ def generate_frames(
 
     if overlay_boxes and use_overlay_worker:
         # On s'assure qu'un worker overlay tourne pour cette caméra
-        target_fps = 10.0
+        target_fps = OVERLAY_TARGET_FPS
         if is_snapshot and snapshot_refresh:
-            target_fps = max(0.2, min(10.0, 1.0 / snapshot_refresh))
+            target_fps = max(0.2, min(OVERLAY_TARGET_FPS, 1.0 / snapshot_refresh))
         ensure_overlay_worker(
             camera_id,
             params,
             base_worker,
             paths_enabled=overlay_paths,
             target_fps=target_fps,
-            detection_stride=detection_stride,
+            detection_stride=detection_stride or OVERLAY_DETECTION_STRIDE,
         )
 
     while True:

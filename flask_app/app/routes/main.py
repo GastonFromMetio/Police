@@ -31,6 +31,7 @@ from app.services.streams import (
     stop_all_workers,
 )
 from app.settings import default_actia_params
+from app.services.lines import clear_line, get_line, set_line
 
 bp = Blueprint("main", __name__)
 
@@ -225,6 +226,45 @@ def camera_detections(camera_id: str):
         return jsonify({"error": f"RT-DETR erreur: {exc}"}), 500
 
     return jsonify({"detections": detections, "stale": False})
+
+
+@bp.route("/cameras/<camera_id>/line", methods=["GET", "PUT", "DELETE"])
+def camera_line(camera_id: str):
+    if request.method == "GET":
+        line = get_line(camera_id)
+        if not line:
+            return jsonify({"camera_id": camera_id, "line": None}), 404
+        x1, y1, x2, y2 = line
+        return jsonify(
+            {
+                "camera_id": camera_id,
+                "line": {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "normalized": True},
+            }
+        )
+
+    if request.method == "DELETE":
+        removed = clear_line(camera_id)
+        status = 200 if removed else 404
+        return jsonify({"camera_id": camera_id, "removed": removed}), status
+
+    payload = request.get_json(silent=True) or {}
+    try:
+        x1 = float(payload["x1"])
+        y1 = float(payload["y1"])
+        x2 = float(payload["x2"])
+        y2 = float(payload["y2"])
+    except Exception:
+        return jsonify({"error": "Payload invalide: x1,y1,x2,y2 requis."}), 400
+    frame_width = payload.get("frame_width")
+    frame_height = payload.get("frame_height")
+    frame_size = None
+    if isinstance(frame_width, (int, float)) and isinstance(frame_height, (int, float)):
+        frame_size = (int(frame_width), int(frame_height))
+    if (x1 == x2) and (y1 == y2):
+        return jsonify({"error": "Les deux points de la ligne doivent être distincts."}), 400
+
+    line = set_line(camera_id, x1, y1, x2, y2, frame_size=frame_size)
+    return jsonify({"camera_id": camera_id, "line": {**line, "normalized": True}})
 
 
 @bp.route("/tracking/<camera_id>")
