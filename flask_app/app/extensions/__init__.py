@@ -7,6 +7,7 @@ import os
 from flask import Flask
 
 from app.extensions.database import db
+from app.services.track_persistence import track_store
 
 
 def init_extensions(app: Flask) -> None:
@@ -14,5 +15,6 @@ def init_extensions(app: Flask) -> None:
     if os.environ.get("DISABLE_DB", "").lower() in {"1", "true", "yes"}:
         return
     db.init_app(app)
+    track_store.init_app(app)
     with app.app_context():
         db.create_all()

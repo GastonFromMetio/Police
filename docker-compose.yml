@@ -1,48 +1,29 @@
-version: "3.9"
-
 services:
-  app:
-    build: .
-    container_name: analysecam_app
-    env_file:
-      - .env
-    environment:
-      DATABASE_URL: ${DATABASE_URL:-mysql+pymysql://analysecam:analysecam@db:3306/analysecam}
-    ports:
-      - "8000:8000"
-    depends_on:
-      db:
-        condition: service_healthy
-    restart: unless-stopped
-
   db:
-    image: mysql:8.0
+    image: postgres:16
     container_name: analysecam_db
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
-      MYSQL_DATABASE: ${DB_NAME:-analysecam}
-      MYSQL_USER: ${DB_USER:-analysecam}
-      MYSQL_PASSWORD: ${DB_PASSWORD:-analysecam}
+      POSTGRES_USER: ${DB_USER:-analysecam}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-analysecam}
+      POSTGRES_DB: ${DB_NAME:-analysecam}
     ports:
-      - "3306:3306"
+      - "5432:5432"
     volumes:
-      - db_data:/var/lib/mysql
+      - db_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u${MYSQL_USER:-analysecam} -p${MYSQL_PASSWORD:-analysecam} --silent"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-analysecam} -d ${DB_NAME:-analysecam}"]
       interval: 10s
       timeout: 5s
       retries: 5
     restart: unless-stopped
 
-  phpmyadmin:
-    image: phpmyadmin:5.2
-    container_name: analysecam_phpmyadmin
+  adminer:
+    image: adminer:4
+    container_name: analysecam_adminer
     environment:
-      PMA_HOST: db
-      PMA_PORT: 3306
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
+      ADMINER_DEFAULT_SERVER: db
     ports:
-      - "${PMA_PORT:-8080}:80"
+      - "${ADMINER_PORT:-8080}:8080"
     depends_on:
       db:
         condition: service_healthy

@@ -11,6 +11,7 @@ import numpy as np
 
 from app.services.detections import _parse_number
 from app.services.detections import ensure_recent_detections
+from app.services.track_persistence import track_store
 
 
 @dataclass
@@ -20,6 +21,7 @@ class Track:
     label: str
     confidence: float
     last_seen: float
+    started_at: float
 
 
 def _iou(box_a: List[float], box_b: List[float]) -> float:
@@ -101,6 +103,7 @@ class ByteTracker:
                     label=str(det.get("label", "obj")),
                     confidence=float(det.get("confidence", 0)),
                     last_seen=now,
+                    started_at=now,
                 )
             )
             self._next_id += 1
@@ -109,6 +112,9 @@ class ByteTracker:
         """Run detection->tracking and return active tracks with IDs."""
         detections = ensure_recent_detections(camera_id, frame, max_age=self.detection_max_age)
         now = time.time()
+        track_store.record_camera(camera_id)
+        new_tracks: List[Track] = []
+        ended_tracks: List[Track] = []
 
         if not self._lock.acquire(timeout=0.5):
             # Évite de bloquer /tracking : on retourne l'état courant
@@ -132,6 +138,8 @@ class ByteTracker:
                 if self.low_conf_thresh * 100 <= d.get("confidence", 0) < self.high_conf_thresh * 100
             ]
 
+            previous_tracks = list(self._tracks)
+
             # First pass: match existing tracks with high-conf dets
             matches, unmatched_tracks, unmatched_dets = self._match(self._tracks, high)
 
@@ -144,6 +152,7 @@ class ByteTracker:
                         label=str(det.get("label", "obj")),
                         confidence=float(det.get("confidence", 0)),
                         last_seen=now,
+                        started_at=track.started_at,
                     )
                 )
 
@@ -158,6 +167,7 @@ class ByteTracker:
                             label=str(det.get("label", "obj")),
                             confidence=float(det.get("confidence", 0)),
                             last_seen=now,
+                            started_at=track.started_at,
                         )
                     )
                 unmatched_tracks = rescue_unmatched_tracks
@@ -172,8 +182,23 @@ class ByteTracker:
             self._tracks = updated_tracks
             self._spawn_tracks(unmatched_dets, now)
             tracks = list(self._tracks)
+            previous_ids = {t.track_id for t in previous_tracks}
+            current_ids = {t.track_id for t in self._tracks}
+            new_tracks = [t for t in self._tracks if t.track_id not in previous_ids]
+            ended_tracks = [t for t in previous_tracks if t.track_id not in current_ids]
         finally:
             self._lock.release()
+
+        for track in new_tracks:
+            track_store.record_start(
+                camera_id,
+                track.track_id,
+                track.started_at,
+                track.label,
+                track.confidence,
+            )
+        for track in ended_tracks:
+            track_store.record_end(camera_id, track.track_id, now)
 
         return [
             {

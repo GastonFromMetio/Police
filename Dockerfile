@@ -1,3 +1,4 @@
+# CPU base image (compatible Apple Silicon via emulation on x86 or arm64 wheels).
 FROM python:3.11-slim
 
 WORKDIR /app

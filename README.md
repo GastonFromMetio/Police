@@ -67,6 +67,7 @@ DB_NAME=analysecam
 DB_USER=analysecam
 DB_PASSWORD=analysecam
 DISABLE_DB=0            # passez à 1 pour ignorer la base en local (tests rapides)
+DISABLE_TRACK_DB=0      # passez à 1 pour désactiver la persistance des tracks (évite tout I/O)
 
 ACTIA_HOST=90.63.186.243
 ACTIA_PORT=8043
@@ -84,17 +85,41 @@ RTDETR_MIN_INTERVAL=0.35 # Intervalle mini entre deux inférences; plus haut = m
 RTDETR_TRACK_MAX_AGE=1.0 # Âge max (s) des détections réutilisées par le tracking
 ```
 
-## Docker + MySQL
+## Nouvelle archi : Flask natif (GPU Apple) + DB dans Docker (PostgreSQL)
 
-1. Copier le modèle d'environnement : `cp .env.example .env` puis compléter les variables ACTIA/DB si besoin.
-2. Construire et lancer : `docker-compose up --build`.
-3. L'API Flask est disponible sur `http://localhost:8000` et la base MySQL sur le port `3306`.
-4. phpMyAdmin est exposé sur `http://localhost:8080` (variable `PMA_PORT`).
-5. Hors Docker, configurez `DB_HOST=localhost` (ou l'IP/Unix socket de votre MySQL local) et assurez-vous que le serveur tourne.
-6. Pour des tests rapides sans base, définissez `DISABLE_DB=1` dans `.env` : le projet démarre sans initialiser MySQL.
+- Application Flask + IA : lancée en natif sur macOS (venv) pour profiter de `device="mps"` (GPU Apple).
+- Base de données : Postgres dans Docker, exposée sur `localhost:5432`.
 
-- Vérifier la connexion MySQL : `GET http://localhost:8000/db/health`
-- Insérer une ligne de test : `POST http://localhost:8000/db/pings` avec `{"note": "ok"}` puis lister via `GET http://localhost:8000/db/pings`
+### Lancer la base en Docker
+
+```bash
+cd analyseCam
+cp .env.example .env   # si besoin, complétez ACTIA_*
+docker-compose up -d   # démarre uniquement Postgres
+```
+
+La base est accessible depuis macOS via `postgresql://analysecam:analysecam@localhost:5432/analysecam`.
+Adminer (GUI) est disponible sur `http://localhost:8080` (login analysecam/analysecam, DB analysecam).
+
+### Lancer l'app en natif (avec MPS)
+
+```bash
+cd analyseCam
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+export PYTORCH_ENABLE_MPS_FALLBACK=1  # recommandé sur Apple Silicon
+python flask_app/run.py
+```
+
+L'app écoute sur `http://localhost:8000` et se connecte à Postgres via les variables de `.env`.
+
+### Notes perf
+
+- Sur Apple Silicon, MPS (GPU) n'est pas disponible dans Docker. D'où l'exécution native pour l'IA.
+- Pour soulager le CPU : ajustez `RTDETR_DOWNSCALE`, `RTDETR_MIN_INTERVAL`, `RTDETR_TRACK_MAX_AGE`, et `DISABLE_TRACK_DB=1` si vous souhaitez désactiver les écritures de tracks.
+- La persistance des tracks se fait en arrière-plan, donc l'impact sur l'inférence reste limité.
+- Les tracks stockent la classe, la confiance et les timecodes d'entrée/sortie (pas de bounding boxes en base).
 
 ### Réduire la latence des bounding boxes
 
