@@ -97,6 +97,13 @@
               <button type="button" class="line-delete danger">Supprimer</button>
               <span class="line-status"></span>
             </div>
+            <h4>Zone de détection (3 à 8 points)</h4>
+            <div class="line-actions">
+              <button type="button" class="zone-draw secondary">Tracer une zone</button>
+              <button type="button" class="zone-save">Sauvegarder</button>
+              <button type="button" class="zone-delete danger">Supprimer</button>
+              <span class="zone-status"></span>
+            </div>
           </div>
         </div>
       {% endfor %}
@@ -155,6 +162,10 @@
       const lineDraw = card.querySelector(".line-draw");
       const lineDelete = card.querySelector(".line-delete");
       const lineStatus = card.querySelector(".line-status");
+      const zoneSave = card.querySelector(".zone-save");
+      const zoneDraw = card.querySelector(".zone-draw");
+      const zoneDelete = card.querySelector(".zone-delete");
+      const zoneStatus = card.querySelector(".zone-status");
       if (!trackingUrl || !feed || !list || !status || !videoContainer || !streamToggle) {
         return;
       }
@@ -166,6 +177,9 @@
       let currentLine = null;
       let drawMode = false;
       let pendingPoint = null;
+      let currentZone = [];
+      let zoneDraft = [];
+      let zoneDrawMode = false;
       const clearOverlay = () => {
         if (overlayCtx && overlayCanvas) {
           overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
@@ -185,9 +199,8 @@
         return `${baseSrc}?${params.toString()}`;
       };
 
-      const drawOverlayLine = () => {
+      const drawLineOverlay = () => {
         if (!overlayCanvas || !overlayCtx) return;
-        overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
         if (!currentLine) return;
         const { x1, y1, x2, y2 } = currentLine;
         if (
@@ -248,11 +261,48 @@
         overlayCtx.fillText("A (droite)", (midX - nx * 0.08) * overlayCanvas.width, (midY - ny * 0.08) * overlayCanvas.height);
       };
 
+      const drawZoneOverlay = () => {
+        if (!overlayCanvas || !overlayCtx) return;
+        const pts = zoneDrawMode ? zoneDraft : currentZone;
+        if (!pts || !pts.length) return;
+        const w = overlayCanvas.width;
+        const h = overlayCanvas.height;
+        overlayCtx.strokeStyle = "rgba(79, 70, 229, 0.9)";
+        overlayCtx.lineWidth = 2;
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(pts[0].x * w, pts[0].y * h);
+        for (let i = 1; i < pts.length; i += 1) {
+          overlayCtx.lineTo(pts[i].x * w, pts[i].y * h);
+        }
+        if (pts.length >= 3) {
+          overlayCtx.closePath();
+          overlayCtx.fillStyle = "rgba(79, 70, 229, 0.18)";
+          overlayCtx.fill();
+        }
+        overlayCtx.stroke();
+        pts.forEach((p, idx) => {
+          overlayCtx.beginPath();
+          overlayCtx.fillStyle = idx === 0 ? "#0ea5e9" : "#1f2937";
+          overlayCtx.arc(p.x * w, p.y * h, 5, 0, Math.PI * 2);
+          overlayCtx.fill();
+          overlayCtx.fillStyle = "#0f172a";
+          overlayCtx.font = "bold 11px sans-serif";
+          overlayCtx.fillText(`${idx + 1}`, p.x * w + 8, p.y * h - 4);
+        });
+      };
+
+      const drawOverlay = () => {
+        if (!overlayCanvas || !overlayCtx) return;
+        overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+        drawZoneOverlay();
+        drawLineOverlay();
+      };
+
       const resizeOverlay = () => {
         if (!overlayCanvas) return;
         overlayCanvas.width = feed.clientWidth || feed.naturalWidth || 0;
         overlayCanvas.height = feed.clientHeight || feed.naturalHeight || 0;
-        drawOverlayLine();
+        drawOverlay();
       };
 
       const refreshStream = () => {
@@ -373,7 +423,8 @@
           label.className = "label";
           const id = track.id ? `ID ${track.id}` : "ID ?";
           const direction = track.line_crossing ? ` • Passage ${track.line_crossing}` : "";
-          label.textContent = `${id} — ${track.label || "Objet"}${direction}`;
+          const zoneFlag = track.in_zone ? " • Dans la zone" : "";
+          label.textContent = `${id} — ${track.label || "Objet"}${direction}${zoneFlag}`;
           const conf = document.createElement("span");
           conf.className = "confidence";
           const confidence = typeof track.confidence === "number" ? track.confidence.toFixed(1) : track.confidence;
@@ -420,6 +471,12 @@
         lineStatus.style.color = ok ? "green" : "red";
       };
 
+      const setZoneStatus = (text, ok = true) => {
+        if (!zoneStatus) return;
+        zoneStatus.textContent = text;
+        zoneStatus.style.color = ok ? "green" : "red";
+      };
+
       const loadLine = () => {
         fetch(`/cameras/${encodeURIComponent(card.dataset.cameraId)}/line`)
           .then((resp) =>
@@ -429,11 +486,11 @@
             if (ok && data.line) {
               const { x1, y1, x2, y2 } = data.line;
               currentLine = { x1: Number(x1), y1: Number(y1), x2: Number(x2), y2: Number(y2) };
-              drawOverlayLine();
+              drawOverlay();
               setLineStatus("Ligne chargée", true);
             } else {
               currentLine = null;
-              drawOverlayLine();
+              drawOverlay();
               setLineStatus("Aucune ligne", true);
             }
           })
@@ -474,7 +531,7 @@
               if (ok && data.line) {
                 const { x1: lx1, y1: ly1, x2: lx2, y2: ly2 } = data.line;
                 currentLine = { x1: Number(lx1), y1: Number(ly1), x2: Number(lx2), y2: Number(ly2) };
-                drawOverlayLine();
+                drawOverlay();
                 setLineStatus("Ligne enregistrée", true);
               } else {
                 setLineStatus(data.error || "Erreur sauvegarde", false);
@@ -510,7 +567,7 @@
             .then(({ ok }) => {
               if (ok) {
                 currentLine = null;
-                drawOverlayLine();
+                drawOverlay();
                 setLineStatus("Ligne supprimée", true);
               } else {
                 setLineStatus("Aucune ligne à supprimer", false);
@@ -520,10 +577,137 @@
         });
       }
 
+      const loadZone = () => {
+        fetch(`/cameras/${encodeURIComponent(card.dataset.cameraId)}/zone`)
+          .then((resp) =>
+            resp.json().then((data) => ({ ok: resp.ok, data }))
+          )
+          .then(({ ok, data }) => {
+            if (ok && data.zone && Array.isArray(data.zone.points)) {
+              currentZone = data.zone.points.map((p) => ({ x: Number(p.x), y: Number(p.y) }));
+              zoneDraft = [];
+              drawOverlay();
+              setZoneStatus("Zone chargée", true);
+            } else {
+              currentZone = [];
+              zoneDraft = [];
+              drawOverlay();
+              setZoneStatus("Aucune zone", true);
+            }
+          })
+          .catch(() => setZoneStatus("Erreur chargement zone", false));
+      };
+
+      if (zoneSave) {
+        zoneSave.addEventListener("click", () => {
+          const activeZone = zoneDrawMode ? zoneDraft : currentZone;
+          const width = feed.naturalWidth || feed.clientWidth || 0;
+          const height = feed.naturalHeight || feed.clientHeight || 0;
+          if (!width || !height) {
+            setZoneStatus("Flux non chargé : impossible d'enregistrer la zone.", false);
+            return;
+          }
+          if (!activeZone || activeZone.length < 3) {
+            setZoneStatus("Ajoutez au moins 3 points pour définir la zone.", false);
+            return;
+          }
+          const payload = {
+            points: activeZone.map((p) => ({ x: p.x * width, y: p.y * height })),
+            frame_width: width,
+            frame_height: height,
+          };
+          setZoneStatus("Enregistrement…", true);
+          fetch(`/cameras/${encodeURIComponent(card.dataset.cameraId)}/zone`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          })
+            .then((resp) =>
+              resp.json().then((data) => ({ ok: resp.ok, data }))
+            )
+            .then(({ ok, data }) => {
+              if (ok && data.zone && Array.isArray(data.zone.points)) {
+                currentZone = data.zone.points.map((p) => ({ x: Number(p.x), y: Number(p.y) }));
+                zoneDraft = [];
+                zoneDrawMode = false;
+                if (zoneDraw) {
+                  zoneDraw.textContent = "Tracer une zone";
+                }
+                drawOverlay();
+                setZoneStatus("Zone enregistrée", true);
+              } else {
+                setZoneStatus(data.error || "Erreur sauvegarde", false);
+              }
+            })
+            .catch(() => setZoneStatus("Erreur réseau", false));
+        });
+      }
+
+      if (zoneDraw) {
+        zoneDraw.addEventListener("click", () => {
+          zoneDrawMode = !zoneDrawMode;
+          if (zoneDrawMode) {
+            zoneDraft = [];
+            zoneDraw.textContent = "Ajoutez 3 à 8 points";
+            setZoneStatus("Cliquez sur l'image pour placer 3 à 8 sommets.", true);
+            if (drawMode && lineDraw) {
+              drawMode = false;
+              pendingPoint = null;
+              lineDraw.textContent = "Tracer sur l'image";
+              setLineStatus("Mode dessin ligne désactivé", true);
+            }
+          } else {
+            zoneDraft = [];
+            zoneDraw.textContent = "Tracer une zone";
+            setZoneStatus("Mode zone désactivé", true);
+          }
+          drawOverlay();
+        });
+      }
+
+      if (zoneDelete) {
+        zoneDelete.addEventListener("click", () => {
+          setZoneStatus("Suppression…", true);
+          fetch(`/cameras/${encodeURIComponent(card.dataset.cameraId)}/zone`, {
+            method: "DELETE",
+          })
+            .then((resp) =>
+              resp.json().then((data) => ({ ok: resp.ok, data }))
+            )
+            .then(({ ok }) => {
+              if (ok) {
+                currentZone = [];
+                zoneDraft = [];
+                drawOverlay();
+                setZoneStatus("Zone supprimée", true);
+              } else {
+                setZoneStatus("Aucune zone à supprimer", false);
+              }
+            })
+            .catch(() => setZoneStatus("Erreur réseau", false));
+        });
+      }
+
       videoContainer.addEventListener("click", (evt) => {
-        if (!drawMode) return;
         const rect = feed.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
+        if (zoneDrawMode) {
+          if (zoneDraft.length >= 8) {
+            setZoneStatus("Maximum 8 points atteint.", false);
+            return;
+          }
+          const normX = (evt.clientX - rect.left) / rect.width;
+          const normY = (evt.clientY - rect.top) / rect.height;
+          zoneDraft.push({ x: normX, y: normY });
+          drawOverlay();
+          setZoneStatus(
+            `${zoneDraft.length} point(s) placé(s). ${zoneDraft.length >= 3 ? "Sauvegardez pour valider." : "Encore " + (3 - zoneDraft.length) + " point(s)."
+            }`,
+            true
+          );
+          return;
+        }
+        if (!drawMode) return;
         const normX = (evt.clientX - rect.left) / rect.width;
         const normY = (evt.clientY - rect.top) / rect.height;
         if (!pendingPoint) {
@@ -532,12 +716,13 @@
         } else {
           currentLine = { x1: pendingPoint.x, y1: pendingPoint.y, x2: normX, y2: normY };
           pendingPoint = null;
-          drawOverlayLine();
+          drawOverlay();
           setLineStatus("Ligne prête, cliquez sur Sauvegarder", true);
         }
       });
 
       loadLine();
+      loadZone();
     };
 
     document.querySelectorAll(".camera-card").forEach(setupCard);

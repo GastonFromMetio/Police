@@ -13,6 +13,7 @@ from app.services.detections import _parse_number
 from app.services.detections import ensure_recent_detections
 from app.services.lines import get_line_for_frame
 from app.services.track_persistence import track_store
+from app.services.zones import get_zone_for_frame
 
 
 @dataclass
@@ -41,6 +42,25 @@ def _point_side(
     if abs(cross) < 1e-3:
         return 0
     return 1 if cross > 0 else -1
+
+
+def _point_in_polygon(
+    point: Tuple[float, float],
+    polygon: List[Tuple[float, float]],
+) -> bool:
+    """Return True if point lies inside the polygon using ray casting."""
+    if len(polygon) < 3:
+        return False
+    x, y = point
+    inside = False
+    n = len(polygon)
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        cond = ((y1 > y) != (y2 > y)) and (x < (x2 - x1) * (y - y1) / ((y2 - y1) or 1e-9) + x1)
+        if cond:
+            inside = not inside
+    return inside
 
 
 def _iou(box_a: List[float], box_b: List[float]) -> float:
@@ -88,6 +108,8 @@ class ByteTracker:
         self._lock = threading.Lock()
         # track_id -> last side of the line (-1/1)
         self._line_sides: Dict[int, int] = {}
+        # track_id -> whether the track is currently inside the zone
+        self._zone_states: Dict[int, bool] = {}
 
     def _match(self, tracks: List[Track], detections: List[Dict[str, object]]) -> Tuple[List[Tuple[Track, Dict[str, object]]], List[Track], List[Dict[str, object]]]:
         """Greedy IoU matching between tracks and detections."""
@@ -137,7 +159,10 @@ class ByteTracker:
         new_tracks: List[Track] = []
         ended_tracks: List[Track] = []
         crossing_events: List[Tuple[int, str, str | None, float | None]] = []
+        zone_events: List[Tuple[int, str | None, float | None, str]] = []
         line_points = get_line_for_frame(camera_id, frame.shape)
+        zone_points = get_zone_for_frame(camera_id, frame.shape)
+        zone_inside_map: Dict[int, bool] = {}
 
         if not self._lock.acquire(timeout=0.5):
             # Évite de bloquer /tracking : on retourne l'état courant
@@ -226,8 +251,25 @@ class ByteTracker:
                             )
                         self._line_sides[track.track_id] = side
 
+            if zone_points:
+                for track in tracks:
+                    inside = _point_in_polygon(_center(track.bbox), zone_points)
+                    prev_inside = self._zone_states.get(track.track_id, False)
+                    zone_inside_map[track.track_id] = inside
+                    if inside and not prev_inside:
+                        zone_events.append((track.track_id, track.label, track.confidence, "enter"))
+                    elif not inside and prev_inside:
+                        zone_events.append((track.track_id, track.label, track.confidence, "exit"))
+                    self._zone_states[track.track_id] = inside
+            else:
+                for track in tracks:
+                    zone_inside_map[track.track_id] = False
+
             for track in ended_tracks:
                 self._line_sides.pop(track.track_id, None)
+                prev_inside = self._zone_states.pop(track.track_id, None)
+                if prev_inside:
+                    zone_events.append((track.track_id, track.label, track.confidence, "exit"))
         finally:
             self._lock.release()
 
@@ -243,6 +285,8 @@ class ByteTracker:
             track_store.record_end(camera_id, track.track_id, now)
         for track_id, direction, label, confidence in crossing_events:
             track_store.record_line_crossing(camera_id, track_id, now, direction, label, confidence)
+        for track_id, label, confidence, action in zone_events:
+            track_store.record_zone_event(camera_id, track_id, now, action, label, confidence)
 
         crossing_by_id = {tid: direction for tid, direction, _, _ in crossing_events}
         return [
@@ -253,6 +297,7 @@ class ByteTracker:
                 "confidence": track.confidence,
                 "age_sec": round(now - track.last_seen, 3),
                 "line_crossing": crossing_by_id.get(track.track_id),
+                "in_zone": zone_inside_map.get(track.track_id, False),
             }
             for track in tracks
         ]

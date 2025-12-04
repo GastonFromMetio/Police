@@ -96,3 +96,45 @@ class LineCrossingEvent(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
     camera = db.relationship("Camera", backref=db.backref("line_crossings", lazy=True))
+
+
+class CameraZone(db.Model):
+    """Polygonal zone configured per camera (stored as normalized points JSON)."""
+
+    __tablename__ = "camera_zones"
+    __table_args__ = (db.Index("ix_zone_camera_id", "camera_id"),)
+
+    id = db.Column(db.BigInteger, primary_key=True)
+    camera_id = db.Column(
+        db.BigInteger,
+        db.ForeignKey("cameras.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    points_json = db.Column(db.Text, nullable=False)  # [{"x":0.1,"y":0.2}, ...]
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = db.Column(
+        db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    camera = db.relationship("Camera", backref=db.backref("zone", uselist=False, lazy=True))
+
+
+class ZonePresenceEvent(db.Model):
+    """Log of tracks entering/leaving a configured zone."""
+
+    __tablename__ = "zone_events"
+    __table_args__ = (db.Index("ix_zone_camera_time", "camera_id", "entered_at"),)
+
+    id = db.Column(db.BigInteger, primary_key=True)
+    camera_id = db.Column(
+        db.BigInteger, db.ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    track_key = db.Column(db.String(128), nullable=False)
+    action = db.Column(db.String(16), nullable=False, default="enter")  # enter | exit
+    label = db.Column(db.String(64), nullable=True)
+    confidence = db.Column(db.Float, nullable=True)
+    entered_at = db.Column(db.DateTime, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    camera = db.relationship("Camera", backref=db.backref("zone_events", lazy=True))

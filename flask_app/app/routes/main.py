@@ -32,6 +32,7 @@ from app.services.streams import (
 )
 from app.settings import default_actia_params
 from app.services.lines import clear_line, get_line, set_line
+from app.services.zones import clear_zone, get_zone, set_zone
 
 bp = Blueprint("main", __name__)
 
@@ -265,6 +266,51 @@ def camera_line(camera_id: str):
 
     line = set_line(camera_id, x1, y1, x2, y2, frame_size=frame_size)
     return jsonify({"camera_id": camera_id, "line": {**line, "normalized": True}})
+
+
+@bp.route("/cameras/<camera_id>/zone", methods=["GET", "PUT", "DELETE"])
+def camera_zone(camera_id: str):
+    if request.method == "GET":
+        zone = get_zone(camera_id)
+        if not zone:
+            return jsonify({"camera_id": camera_id, "zone": None}), 404
+        return jsonify(
+            {
+                "camera_id": camera_id,
+                "zone": {"points": [{"x": x, "y": y} for x, y in zone], "normalized": True},
+            }
+        )
+
+    if request.method == "DELETE":
+        removed = clear_zone(camera_id)
+        status = 200 if removed else 404
+        return jsonify({"camera_id": camera_id, "removed": removed}), status
+
+    payload = request.get_json(silent=True) or {}
+    points = payload.get("points")
+    if not isinstance(points, list):
+        return jsonify({"error": "Payload invalide: points requis."}), 400
+    parsed_points = []
+    try:
+        for item in points:
+            parsed_points.append((float(item["x"]), float(item["y"])))
+    except Exception:
+        return jsonify({"error": "Chaque point doit contenir x et y numériques."}), 400
+    frame_width = payload.get("frame_width")
+    frame_height = payload.get("frame_height")
+    frame_size = None
+    if isinstance(frame_width, (int, float)) and isinstance(frame_height, (int, float)):
+        frame_size = (int(frame_width), int(frame_height))
+    try:
+        saved = set_zone(camera_id, parsed_points, frame_size=frame_size)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(
+        {
+            "camera_id": camera_id,
+            "zone": {"points": [{"x": x, "y": y} for x, y in saved], "normalized": True},
+        }
+    )
 
 
 @bp.route("/tracking/<camera_id>")
